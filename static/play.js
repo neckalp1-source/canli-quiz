@@ -6,6 +6,8 @@
   const STORAGE_NICKNAME = "quiz_nickname";
   const HEARTBEAT_INTERVAL_MS = 20000;
   const HEARTBEAT_TIMEOUT_MS = 10000;
+  const WS_CONNECT_TIMEOUT_MS = 3000;
+  const HTTP_POLL_INTERVAL_MS = 1000;
 
   const connBadgeEl = document.getElementById("conn-badge");
   const connTextEl = document.getElementById("conn-text");
@@ -81,6 +83,14 @@
   let timerDeadlinePerf = 0;
   let timerDurationMs = 20000;
   let toastTimeout = null;
+  let transportMode = "ws"; // "ws" | "http"
+  let wsConnectTimeout = null;
+  let wsEverOpened = false;
+  let httpPollTimer = null;
+  let httpActive = false;
+  let renderedPhase = null;
+  let renderedQuestionIndex = -2;
+  let lastRenderedVersion = -1;
 
   function setConnStatus(status, label) {
     connBadgeEl.classList.remove("connected", "reconnecting", "disconnected");
@@ -171,7 +181,217 @@
     return false;
   }
 
+  function clearWsConnectTimeout() {
+    if (wsConnectTimeout) {
+      clearTimeout(wsConnectTimeout);
+      wsConnectTimeout = null;
+    }
+  }
+
+  function stopHttpFallback() {
+    httpActive = false;
+    if (httpPollTimer) {
+      clearTimeout(httpPollTimer);
+      httpPollTimer = null;
+    }
+  }
+
+  function applyJoinedPayload(msg) {
+    playerId = msg.player_id;
+    savedNickname = msg.nickname;
+    joined = true;
+    pendingJoinNickname = null;
+    joinBtn.disabled = false;
+    joinErrorEl.classList.add("hidden");
+    localStorage.setItem(STORAGE_PLAYER_ID, playerId);
+    localStorage.setItem(STORAGE_NICKNAME, savedNickname);
+    updateHeader(savedNickname, 0);
+
+    if (msg.nickname_adjusted) {
+      showToast(`Bu isim kullanımda olduğu için '${savedNickname}' olarak katıldınız.`, 5500);
+    } else if (msg.restored) {
+      showToast("Oturumun geri yüklendi, kaldığın yerden devam ediyorsun.", 3500);
+    }
+  }
+
+  function scheduleHttpPoll() {
+    if (!httpActive) return;
+    if (httpPollTimer) clearTimeout(httpPollTimer);
+    httpPollTimer = setTimeout(pollPlayerState, HTTP_POLL_INTERVAL_MS);
+  }
+
+  async function httpResume() {
+    try {
+      const resp = await fetch("/api/play/resume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ player_id: playerId }),
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+        return;
+      }
+      const data = await resp.json();
+      setConnStatus("connected", "Bağlı (HTTP)");
+      if (!data.found) {
+        clearStoredSession(false);
+        showView("JOIN");
+        return;
+      }
+      applyJoinedPayload(data.joined);
+      if (data.state) renderState(data.state);
+    } catch (_) {
+      setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+    }
+  }
+
+  async function httpJoin(name) {
+    try {
+      const resp = await fetch("/api/play/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nickname: name }),
+        cache: "no-store",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        pendingJoinNickname = null;
+        joinBtn.disabled = false;
+        joinErrorEl.textContent = data.detail || "Katılım başarısız oldu.";
+        joinErrorEl.classList.remove("hidden");
+        showView("JOIN");
+        return;
+      }
+      setConnStatus("connected", "Bağlı (HTTP)");
+      applyJoinedPayload(data.joined);
+      if (data.state) renderState(data.state);
+      scheduleHttpPoll();
+    } catch (_) {
+      joinBtn.disabled = false;
+      setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+      showToast("Sunucuya ulaşılamadı. Lütfen tekrar dene.", 3500);
+    }
+  }
+
+  async function httpSubmitAnswer(questionIndex, optionIndex) {
+    try {
+      const resp = await fetch("/api/play/answer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          player_id: playerId,
+          question_index: questionIndex,
+          option_index: optionIndex,
+        }),
+        cache: "no-store",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (data.reset) {
+        clearStoredSession(true);
+        showToast(data.message || "Oturum sıfırlandı. Tekrar katılabilirsiniz.", 5000);
+        showView("JOIN");
+        return;
+      }
+      if (!resp.ok || !data.accepted) {
+        pendingOptionIndex = null;
+        showToast(data.message || "Cevap gönderilemedi.", 3500);
+        if (data.state) {
+          renderState(data.state);
+        } else if (!answerLocked) {
+          enableOptionButtons();
+        }
+        return;
+      }
+      setConnStatus("connected", "Bağlı (HTTP)");
+      answerLocked = true;
+      pendingOptionIndex = null;
+      if (data.state && data.state.phase === "QUESTION_RESULT") {
+        renderState(data.state);
+      } else {
+        showWaitingScreen(optionIndex);
+      }
+    } catch (_) {
+      pendingOptionIndex = null;
+      showToast("Bağlantı hatası, lütfen tekrar dokun.", 3000);
+      if (!answerLocked) enableOptionButtons();
+    }
+  }
+
+  async function pollPlayerState() {
+    if (!httpActive) return;
+    if (!playerId) {
+      try {
+        const health = await fetch("/api/health", { cache: "no-store" });
+        if (health.ok) {
+          setConnStatus("connected", "Bağlı (HTTP)");
+        } else {
+          setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+        }
+      } catch (_) {
+        setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+      }
+      scheduleHttpPoll();
+      return;
+    }
+
+    if (!joined) {
+      await httpResume();
+      scheduleHttpPoll();
+      return;
+    }
+
+    try {
+      const resp = await fetch(`/api/play/state?player_id=${encodeURIComponent(playerId)}`, {
+        cache: "no-store",
+      });
+      if (!httpActive) return;
+      if (!resp.ok) {
+        setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+      } else {
+        const data = await resp.json();
+        setConnStatus("connected", "Bağlı (HTTP)");
+        if (!data.found) {
+          clearStoredSession(true);
+          showToast("Yarışma sıfırlandı. Tekrar katılabilirsiniz.", 5000);
+          showView("JOIN");
+        } else if (data.state) {
+          renderState(data.state);
+        }
+      }
+    } catch (_) {
+      if (httpActive) {
+        setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+      }
+    } finally {
+      scheduleHttpPoll();
+    }
+  }
+
+  function startHttpFallback() {
+    if (httpActive) return;
+    transportMode = "http";
+    httpActive = true;
+    stopReconnect();
+    stopHeartbeat();
+    clearWsConnectTimeout();
+    if (ws) {
+      const oldWs = ws;
+      ws = null;
+      try {
+        oldWs.close();
+      } catch (_) {}
+    }
+    setConnStatus("reconnecting", "HTTP moduna geçiliyor...");
+    if (pendingJoinNickname && !playerId) {
+      httpJoin(pendingJoinNickname);
+    } else {
+      pollPlayerState();
+    }
+  }
+
   function connectWebSocket() {
+    if (httpActive) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -179,8 +399,19 @@
     const socket = new WebSocket(buildWsUrl());
     ws = socket;
 
+    clearWsConnectTimeout();
+    wsConnectTimeout = setTimeout(() => {
+      if (ws === socket && socket.readyState !== WebSocket.OPEN) {
+        startHttpFallback();
+      }
+    }, WS_CONNECT_TIMEOUT_MS);
+
     socket.onopen = () => {
       if (ws !== socket) return;
+      clearWsConnectTimeout();
+      stopHttpFallback();
+      transportMode = "ws";
+      wsEverOpened = true;
       reconnectAttempt = 0;
       setConnStatus("connected", "Bağlı");
       startHeartbeat();
@@ -214,21 +445,7 @@
       }
 
       if (msg.type === "joined") {
-        playerId = msg.player_id;
-        savedNickname = msg.nickname;
-        joined = true;
-        pendingJoinNickname = null;
-        joinBtn.disabled = false;
-        joinErrorEl.classList.add("hidden");
-        localStorage.setItem(STORAGE_PLAYER_ID, playerId);
-        localStorage.setItem(STORAGE_NICKNAME, savedNickname);
-        updateHeader(savedNickname, 0);
-
-        if (msg.nickname_adjusted) {
-          showToast(`Bu isim kullanımda olduğu için '${savedNickname}' olarak katıldınız.`, 5500);
-        } else if (msg.restored) {
-          showToast("Oturumun geri yüklendi, kaldığın yerden devam ediyorsun.", 3500);
-        }
+        applyJoinedPayload(msg);
         return;
       }
 
@@ -282,8 +499,13 @@
 
     socket.onclose = () => {
       if (ws !== socket) return;
+      clearWsConnectTimeout();
       stopHeartbeat();
       ws = null;
+      if (!wsEverOpened || reconnectAttempt >= 2) {
+        startHttpFallback();
+        return;
+      }
       setConnStatus("disconnected", "Bağlantı koptu");
       scheduleReconnect();
     };
@@ -299,6 +521,9 @@
     answerLocked = false;
     pendingOptionIndex = null;
     currentQuestionIndex = -1;
+    renderedPhase = null;
+    renderedQuestionIndex = -2;
+    lastRenderedVersion = -1;
     localStorage.removeItem(STORAGE_PLAYER_ID);
     updateHeader("", 0);
     stopCountdown();
@@ -411,6 +636,12 @@
 
       btn.addEventListener("click", () => {
         if (answerLocked || pendingOptionIndex !== null) return;
+        if (transportMode === "http") {
+          pendingOptionIndex = idx;
+          disableOptionButtons();
+          httpSubmitAnswer(state.question_index, idx);
+          return;
+        }
         if (!ws || ws.readyState !== WebSocket.OPEN) {
           showToast("Bağlantı koptu, yeniden bağlanılıyor... Lütfen tekrar dokun.", 3000);
           connectWebSocket();
@@ -503,11 +734,41 @@
   }
 
   function renderState(state) {
+    const version = typeof state.state_version === "number" ? state.state_version : -1;
+    if (
+      version >= 0 &&
+      version === lastRenderedVersion &&
+      state.phase === renderedPhase &&
+      state.question_index === renderedQuestionIndex
+    ) {
+      return;
+    }
+
     if (state.me) {
       joined = true;
       savedNickname = state.me.nickname;
       localStorage.setItem(STORAGE_NICKNAME, savedNickname);
       updateHeader(state.me.nickname, state.me.score);
+    }
+
+    if (
+      state.phase === "QUESTION" &&
+      renderedPhase === "QUESTION" &&
+      state.question_index === renderedQuestionIndex
+    ) {
+      if (state.my_answer && state.my_answer.submitted && !answerLocked) {
+        answerLocked = true;
+        showWaitingScreen(state.my_answer.option_index);
+        stopCountdown();
+      } else if (!answerLocked) {
+        const expectedDeadline = performance.now() + Math.max(0, state.remaining_ms || 0);
+        if (Math.abs(expectedDeadline - timerDeadlinePerf) > 1500) {
+          const q = state.question;
+          startCountdown(state.remaining_ms, (q && q.time_limit) || state.time_limit_sec);
+        }
+      }
+      lastRenderedVersion = version;
+      return;
     }
 
     switch (state.phase) {
@@ -535,6 +796,10 @@
       default:
         break;
     }
+
+    renderedPhase = state.phase;
+    renderedQuestionIndex = state.question_index;
+    lastRenderedVersion = version;
   }
 
   // Olaylar
@@ -552,7 +817,9 @@
     localStorage.setItem(STORAGE_NICKNAME, savedNickname);
     pendingJoinNickname = name;
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (transportMode === "http") {
+      httpJoin(name);
+    } else if (ws && ws.readyState === WebSocket.OPEN) {
       safeSend({ type: "join", nickname: name });
     } else {
       connectWebSocket();
@@ -560,6 +827,10 @@
   });
 
   window.addEventListener("online", () => {
+    if (transportMode === "http") {
+      pollPlayerState();
+      return;
+    }
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       reconnectAttempt = 0;
       connectWebSocket();
@@ -567,7 +838,12 @@
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && (!ws || ws.readyState !== WebSocket.OPEN)) {
+    if (document.visibilityState !== "visible") return;
+    if (transportMode === "http") {
+      pollPlayerState();
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
       reconnectAttempt = 0;
       connectWebSocket();
     }
