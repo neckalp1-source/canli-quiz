@@ -12,7 +12,7 @@ import time
 from typing import Any, Optional
 import uuid
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -25,6 +25,7 @@ HOST_KEY = os.getenv("QUIZ_HOST_KEY", "1234")
 MAX_NICKNAME_LEN = 20
 SEND_TIMEOUT_SEC = 3.0
 NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+HTTP_PLAYER_TTL_SEC = 12.0
 
 
 def normalize_nickname(raw: str) -> str:
@@ -101,7 +102,17 @@ class Player:
     total_answer_time_ms: int = 0
     correct_count: int = 0
     connected: bool = True
+    ws_connected: bool = False
+    http_last_seen_mono: float = 0.0
     joined_seq: int = 0
+
+    def is_online(self, now: Optional[float] = None) -> bool:
+        if self.ws_connected:
+            return True
+        if self.http_last_seen_mono <= 0.0:
+            return False
+        cur = time.monotonic() if now is None else now
+        return (cur - self.http_last_seen_mono) <= HTTP_PLAYER_TTL_SEC
 
 
 @dataclass
@@ -127,6 +138,22 @@ class QuizEngine:
         self.timer_task: Optional[asyncio.Task[None]] = None
         self.lock = asyncio.Lock()
         self._join_counter: int = 0
+        self.state_version: int = 1
+
+    def _bump_version_unlocked(self) -> None:
+        self.state_version += 1
+
+    def _sync_online_flags_unlocked(self, now: Optional[float] = None) -> float:
+        cur = time.monotonic() if now is None else now
+        changed = False
+        for p in self.players.values():
+            online = p.is_online(cur)
+            if p.connected != online:
+                p.connected = online
+                changed = True
+        if changed:
+            self._bump_version_unlocked()
+        return cur
 
     def _cancel_timer_unlocked(self) -> None:
         if self.timer_task is not None and not self.timer_task.done():
@@ -162,7 +189,7 @@ class QuizEngine:
                 return candidate, True
             suffix_num += 1
 
-    async def register_player(self, raw_nickname: str) -> tuple[Player, bool]:
+    async def register_player(self, raw_nickname: str, via_ws: bool = True) -> tuple[Player, bool]:
         cleaned = normalize_nickname(raw_nickname)
         if not cleaned:
             raise ValueError("Lütfen geçerli bir takma ad girin.")
@@ -173,38 +200,71 @@ class QuizEngine:
         async with self.lock:
             unique_name, adjusted = self._make_unique_nickname_unlocked(cleaned)
             self._join_counter += 1
+            now = time.monotonic()
             player = Player(
                 id=uuid.uuid4().hex,
                 nickname=unique_name,
                 connected=True,
+                ws_connected=via_ws,
+                http_last_seen_mono=0.0 if via_ws else now,
                 joined_seq=self._join_counter,
             )
             self.players[player.id] = player
+            self._bump_version_unlocked()
             return player, adjusted
 
-    async def resume_player(self, player_id: str) -> Optional[Player]:
+    async def resume_player(self, player_id: str, via_ws: bool = True) -> Optional[Player]:
         if not player_id:
             return None
         async with self.lock:
             player = self.players.get(player_id)
             if player is None:
                 return None
-            player.connected = True
+            if via_ws:
+                player.ws_connected = True
+            else:
+                player.http_last_seen_mono = time.monotonic()
+            player.connected = player.is_online()
+            self._bump_version_unlocked()
             return player
 
+    async def touch_http_player(self, player_id: str) -> tuple[Optional[Player], bool]:
+        """HTTP polling oyuncusunu canlı tutar. Dönüş: (player_or_none, became_online)."""
+        if not player_id:
+            return None, False
+        async with self.lock:
+            player = self.players.get(player_id)
+            if player is None:
+                return None, False
+            now = time.monotonic()
+            was_online = player.is_online(now)
+            player.http_last_seen_mono = now
+            player.connected = True
+            if not was_online:
+                self._bump_version_unlocked()
+                return player, True
+            return player, False
+
     async def mark_player_disconnected(self, player_id: str) -> bool:
-        """Oyuncuyu çevrimdışı işaretler. Herkes cevapladığı için soru bitmeli ise True döner."""
+        """Oyuncuyu WS bağlantısı koptu işaretler. Herkes cevapladığı için soru bitmeli ise True döner."""
         async with self.lock:
             player = self.players.get(player_id)
             if player is None:
                 return False
-            player.connected = False
-            if self.phase == "QUESTION" and self._all_connected_answered_unlocked():
+            now = time.monotonic()
+            player.ws_connected = False
+            now_online = player.is_online(now)
+            changed = player.connected != now_online
+            player.connected = now_online
+            if changed:
+                self._bump_version_unlocked()
+            if not now_online and self.phase == "QUESTION" and self._all_connected_answered_unlocked(now):
                 return True
             return False
 
-    def _all_connected_answered_unlocked(self) -> bool:
-        connected_ids = [p.id for p in self.players.values() if p.connected]
+    def _all_connected_answered_unlocked(self, now: Optional[float] = None) -> bool:
+        cur = self._sync_online_flags_unlocked(now)
+        connected_ids = [p.id for p in self.players.values() if p.is_online(cur)]
         return bool(connected_ids) and all(pid in self.current_answers for pid in connected_ids)
 
     def _get_rankings_unlocked(self) -> list[dict[str, Any]]:
@@ -252,12 +312,14 @@ class QuizEngine:
                 if self.current_index + 1 >= len(self.questions):
                     self._cancel_timer_unlocked()
                     self.phase = "FINISHED"
+                    self._bump_version_unlocked()
                     return None
                 self.current_index += 1
 
             question = self._current_question_unlocked()
             if question is None:
                 self.phase = "FINISHED"
+                self._bump_version_unlocked()
                 return None
 
             self._cancel_timer_unlocked()
@@ -272,6 +334,7 @@ class QuizEngine:
             self.question_ends_mono = now + duration
             self.question_token += 1
             self.phase = "QUESTION"
+            self._bump_version_unlocked()
             return self.question_token, duration
 
     async def submit_answer(
@@ -319,7 +382,8 @@ class QuizEngine:
                 is_correct=is_correct,
                 points=points,
             )
-            should_finish = self._all_connected_answered_unlocked()
+            self._bump_version_unlocked()
+            should_finish = self._all_connected_answered_unlocked(now)
             return True, "Cevabınız alındı.", should_finish
 
     async def finish_current_question(self, expected_token: Optional[int] = None) -> bool:
@@ -344,6 +408,7 @@ class QuizEngine:
                     player.total_answer_time_ms += rec.elapsed_ms
 
             self.phase = "QUESTION_RESULT"
+            self._bump_version_unlocked()
             return True
 
     async def show_leaderboard(self) -> bool:
@@ -354,6 +419,7 @@ class QuizEngine:
                 self.phase = "FINISHED"
             else:
                 self.phase = "LEADERBOARD"
+            self._bump_version_unlocked()
             return True
 
     async def advance_after_result_or_leaderboard(self) -> tuple[bool, Optional[tuple[int, float]]]:
@@ -364,12 +430,14 @@ class QuizEngine:
             if self.current_index + 1 >= len(self.questions):
                 self._cancel_timer_unlocked()
                 self.phase = "FINISHED"
+                self._bump_version_unlocked()
                 return True, None
 
             self.current_index += 1
             question = self._current_question_unlocked()
             if question is None:
                 self.phase = "FINISHED"
+                self._bump_version_unlocked()
                 return True, None
 
             self._cancel_timer_unlocked()
@@ -384,6 +452,7 @@ class QuizEngine:
             self.question_ends_mono = now + duration
             self.question_token += 1
             self.phase = "QUESTION"
+            self._bump_version_unlocked()
             return True, (self.question_token, duration)
 
     async def reset_game(self, clear_players: bool = False) -> Optional[str]:
@@ -415,6 +484,7 @@ class QuizEngine:
                     p.last_points = 0
                     p.total_answer_time_ms = 0
                     p.correct_count = 0
+            self._bump_version_unlocked()
 
         return warning
 
@@ -427,6 +497,7 @@ class QuizEngine:
 
     async def build_host_state(self) -> dict[str, Any]:
         async with self.lock:
+            self._sync_online_flags_unlocked()
             total_questions = len(self.questions)
             players_total = len(self.players)
             players_connected = sum(1 for p in self.players.values() if p.connected)
@@ -443,6 +514,7 @@ class QuizEngine:
 
             payload: dict[str, Any] = {
                 "type": "host_state",
+                "state_version": self.state_version,
                 "title": self.title,
                 "phase": self.phase,
                 "question_index": self.current_index,
@@ -486,6 +558,7 @@ class QuizEngine:
 
     async def build_host_stats_update(self) -> dict[str, Any]:
         async with self.lock:
+            self._sync_online_flags_unlocked()
             players_list = [
                 {
                     "id": p.id,
@@ -497,6 +570,7 @@ class QuizEngine:
             ]
             return {
                 "type": "host_stats",
+                "state_version": self.state_version,
                 "phase": self.phase,
                 "players_total": len(self.players),
                 "players_connected": sum(1 for p in self.players.values() if p.connected),
@@ -525,6 +599,7 @@ class QuizEngine:
 
                 base: dict[str, Any] = {
                     "type": "player_state",
+                    "state_version": self.state_version,
                     "title": self.title,
                     "phase": self.phase,
                     "question_index": self.current_index,
@@ -594,6 +669,7 @@ class QuizEngine:
 
     async def get_health_summary(self) -> dict[str, Any]:
         async with self.lock:
+            self._sync_online_flags_unlocked()
             return {
                 "status": "ok",
                 "title": self.title,
@@ -795,6 +871,79 @@ class HostVerifyRequest(BaseModel):
     key: str = ""
 
 
+class HostCommandRequest(BaseModel):
+    type: str
+    clear_players: bool = False
+
+
+class PlayJoinRequest(BaseModel):
+    nickname: str = ""
+
+
+class PlayResumeRequest(BaseModel):
+    player_id: str = ""
+
+
+class PlayAnswerRequest(BaseModel):
+    player_id: str = ""
+    question_index: int
+    option_index: int
+
+
+def _require_host_key(x_host_key: Optional[str], key: Optional[str]) -> None:
+    provided = x_host_key if x_host_key is not None else key
+    if not is_valid_host_key(provided):
+        raise HTTPException(status_code=401, detail="Geçersiz Host PIN")
+
+
+async def execute_host_command(msg: dict[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+    msg_type = msg.get("type")
+
+    if msg_type == "start_game":
+        timer_info = await engine.start_next_question(start_from_beginning=True)
+        if timer_info is not None:
+            token, duration = timer_info
+            await broadcast_full_state()
+            schedule_question_timer(token, duration)
+        return await engine.build_host_state(), None
+
+    if msg_type == "end_question":
+        finished = await engine.finish_current_question()
+        if finished:
+            await broadcast_full_state()
+        return await engine.build_host_state(), None
+
+    if msg_type == "show_leaderboard":
+        changed = await engine.show_leaderboard()
+        if changed:
+            await broadcast_full_state()
+        return await engine.build_host_state(), None
+
+    if msg_type == "next_question":
+        changed, timer_info = await engine.advance_after_result_or_leaderboard()
+        if changed:
+            await broadcast_full_state()
+            if timer_info is not None:
+                token, duration = timer_info
+                schedule_question_timer(token, duration)
+        return await engine.build_host_state(), None
+
+    if msg_type == "reset_game":
+        clear_players = bool(msg.get("clear_players", False))
+        warning = await engine.reset_game(clear_players=clear_players)
+        if clear_players:
+            await manager.send_all_and_disconnect_players(
+                {"type": "session_reset", "message": "Yarışma sıfırlandı. Tekrar katılabilirsiniz."}
+            )
+            state = await engine.build_host_state()
+            await manager.broadcast_hosts(state)
+            return state, warning
+        await broadcast_full_state()
+        return await engine.build_host_state(), warning
+
+    raise ValueError(f"Bilinmeyen komut: {msg_type}")
+
+
 @app.get("/")
 async def index_page() -> FileResponse:
     return FileResponse(STATIC_DIR / "play.html", headers=NO_CACHE_HEADERS)
@@ -834,6 +983,127 @@ async def verify_host_key(body: HostVerifyRequest) -> JSONResponse:
     raise HTTPException(status_code=401, detail="Geçersiz Host PIN")
 
 
+@app.get("/api/host/state")
+async def http_host_state(
+    x_host_key: Optional[str] = Header(default=None),
+    key: Optional[str] = Query(default=None),
+) -> JSONResponse:
+    _require_host_key(x_host_key, key)
+    return JSONResponse(await engine.build_host_state(), headers=NO_CACHE_HEADERS)
+
+
+@app.post("/api/host/command")
+async def http_host_command(
+    body: HostCommandRequest,
+    x_host_key: Optional[str] = Header(default=None),
+    key: Optional[str] = Query(default=None),
+) -> JSONResponse:
+    _require_host_key(x_host_key, key)
+    try:
+        state, warning = await execute_host_command(
+            {"type": body.type, "clear_players": body.clear_players}
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse({"ok": True, "state": state, "warning": warning}, headers=NO_CACHE_HEADERS)
+
+
+@app.post("/api/play/join")
+async def http_play_join(body: PlayJoinRequest) -> JSONResponse:
+    try:
+        player, adjusted = await engine.register_player(body.nickname, via_ws=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    states = await engine.build_player_states(only_player_id=player.id)
+    await broadcast_host_stats()
+    if engine.phase == "LOBBY":
+        await manager.broadcast_players_json({"type": "lobby_count", "player_count": len(engine.players)})
+
+    return JSONResponse(
+        {
+            "joined": {
+                "type": "joined",
+                "player_id": player.id,
+                "nickname": player.nickname,
+                "nickname_adjusted": adjusted,
+                "restored": False,
+            },
+            "state": states.get(player.id),
+        },
+        headers=NO_CACHE_HEADERS,
+    )
+
+
+@app.post("/api/play/resume")
+async def http_play_resume(body: PlayResumeRequest) -> JSONResponse:
+    requested_id = (body.player_id or "").strip()
+    player = await engine.resume_player(requested_id, via_ws=False)
+    if player is None:
+        return JSONResponse({"found": False}, headers=NO_CACHE_HEADERS)
+
+    states = await engine.build_player_states(only_player_id=player.id)
+    await broadcast_host_stats()
+    return JSONResponse(
+        {
+            "found": True,
+            "joined": {
+                "type": "joined",
+                "player_id": player.id,
+                "nickname": player.nickname,
+                "nickname_adjusted": False,
+                "restored": True,
+            },
+            "state": states.get(player.id),
+        },
+        headers=NO_CACHE_HEADERS,
+    )
+
+
+@app.get("/api/play/state")
+async def http_play_state(player_id: str = Query(..., min_length=1)) -> JSONResponse:
+    player, became_online = await engine.touch_http_player(player_id.strip())
+    if player is None:
+        return JSONResponse({"found": False, "reset": True}, headers=NO_CACHE_HEADERS)
+    if became_online:
+        await broadcast_host_stats()
+    states = await engine.build_player_states(only_player_id=player.id)
+    return JSONResponse({"found": True, "state": states.get(player.id)}, headers=NO_CACHE_HEADERS)
+
+
+@app.post("/api/play/answer")
+async def http_play_answer(body: PlayAnswerRequest) -> JSONResponse:
+    pid = (body.player_id or "").strip()
+    player, became_online = await engine.touch_http_player(pid)
+    if player is None:
+        return JSONResponse(
+            {"accepted": False, "message": "Oyuncu oturumu bulunamadı.", "reset": True},
+            headers=NO_CACHE_HEADERS,
+        )
+
+    accepted, message, should_finish = await engine.submit_answer(
+        player_id=pid,
+        question_index=body.question_index,
+        option_index=body.option_index,
+    )
+    if should_finish and await engine.finish_current_question():
+        await broadcast_full_state()
+    elif accepted or became_online:
+        await broadcast_host_stats()
+
+    states = await engine.build_player_states(only_player_id=pid)
+    return JSONResponse(
+        {
+            "accepted": accepted,
+            "question_index": body.question_index,
+            "option_index": body.option_index,
+            "message": message,
+            "state": states.get(pid),
+        },
+        headers=NO_CACHE_HEADERS,
+    )
+
+
 @app.websocket("/ws/host")
 async def ws_host(ws: WebSocket, key: Optional[str] = Query(default=None)) -> None:
     await ws.accept()
@@ -864,47 +1134,14 @@ async def ws_host(ws: WebSocket, key: Optional[str] = Query(default=None)) -> No
                 await manager.send_json(ws, {"type": "pong"})
                 continue
 
-            if msg_type == "start_game":
-                timer_info = await engine.start_next_question(start_from_beginning=True)
-                if timer_info is not None:
-                    token, duration = timer_info
-                    await broadcast_full_state()
-                    schedule_question_timer(token, duration)
-                else:
-                    await manager.send_json(ws, await engine.build_host_state())
-                continue
-
-            if msg_type == "end_question":
-                finished = await engine.finish_current_question()
-                if finished:
-                    await broadcast_full_state()
-                continue
-
-            if msg_type == "show_leaderboard":
-                changed = await engine.show_leaderboard()
-                if changed:
-                    await broadcast_full_state()
-                continue
-
-            if msg_type == "next_question":
-                changed, timer_info = await engine.advance_after_result_or_leaderboard()
-                if changed:
-                    await broadcast_full_state()
-                    if timer_info is not None:
-                        token, duration = timer_info
-                        schedule_question_timer(token, duration)
-                continue
-
-            if msg_type == "reset_game":
-                clear_players = bool(msg.get("clear_players", False))
-                warning = await engine.reset_game(clear_players=clear_players)
-                if clear_players:
-                    await manager.send_all_and_disconnect_players(
-                        {"type": "session_reset", "message": "Yarışma sıfırlandı. Tekrar katılabilirsiniz."}
-                    )
-                    await manager.broadcast_hosts(await engine.build_host_state())
-                else:
-                    await broadcast_full_state()
+            if msg_type in ("start_game", "end_question", "show_leaderboard", "next_question", "reset_game"):
+                try:
+                    state, warning = await execute_host_command(msg)
+                except ValueError as exc:
+                    await manager.send_json(ws, {"type": "error", "message": str(exc)})
+                    continue
+                if msg_type == "start_game" and state.get("phase") != "QUESTION":
+                    await manager.send_json(ws, state)
                 if warning:
                     await manager.send_json(ws, {"type": "warning", "message": warning})
                 continue
