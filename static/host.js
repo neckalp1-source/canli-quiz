@@ -5,6 +5,8 @@
   const HOST_KEY_STORAGE = "quiz_host_key";
   const HEARTBEAT_INTERVAL_MS = 20000;
   const HEARTBEAT_TIMEOUT_MS = 10000;
+  const WS_CONNECT_TIMEOUT_MS = 3000;
+  const HTTP_POLL_INTERVAL_MS = 1000;
 
   const authOverlay = document.getElementById("auth-overlay");
   const authForm = document.getElementById("auth-form");
@@ -76,6 +78,14 @@
   let timerDeadlinePerf = 0;
   let timerDurationMs = 20000;
   let latestState = null;
+  let transportMode = "ws"; // "ws" | "http"
+  let wsConnectTimeout = null;
+  let wsEverOpened = false;
+  let httpPollTimer = null;
+  let httpActive = false;
+  let renderedPhase = null;
+  let renderedQuestionIndex = -2;
+  let lastRenderedVersion = -1;
 
   function setupDynamicQr() {
     const joinUrl = `${window.location.origin}/play`;
@@ -101,6 +111,8 @@
     authBlocked = true;
     stopReconnect();
     stopHeartbeat();
+    clearWsConnectTimeout();
+    stopHttpFallback();
     hostApp.classList.add("hidden");
     authOverlay.classList.remove("hidden");
     if (message) {
@@ -128,12 +140,113 @@
     });
   }
 
-  function sendCommand(payload) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    } else {
-      showBanner("Sunucu bağlantısı bekleniyor...");
+  function clearWsConnectTimeout() {
+    if (wsConnectTimeout) {
+      clearTimeout(wsConnectTimeout);
+      wsConnectTimeout = null;
     }
+  }
+
+  function stopHttpFallback() {
+    httpActive = false;
+    if (httpPollTimer) {
+      clearTimeout(httpPollTimer);
+      httpPollTimer = null;
+    }
+  }
+
+  function getHostAuthHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (hostKey) headers["X-Host-Key"] = hostKey;
+    return headers;
+  }
+
+  async function pollHostState() {
+    if (!httpActive || authBlocked) return;
+    try {
+      const resp = await fetch("/api/host/state", {
+        headers: getHostAuthHeaders(),
+        cache: "no-store",
+      });
+      if (!httpActive || authBlocked) return;
+      if (resp.status === 401) {
+        stopHttpFallback();
+        sessionStorage.removeItem(HOST_KEY_STORAGE);
+        showAuthOverlay("Geçersiz Host PIN. Lütfen tekrar giriş yapın.");
+        return;
+      }
+      if (!resp.ok) {
+        setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+      } else {
+        const data = await resp.json();
+        setConnStatus("connected", "Bağlı (HTTP)");
+        latestState = data;
+        renderState(data);
+      }
+    } catch (_) {
+      if (httpActive && !authBlocked) {
+        setConnStatus("reconnecting", "Yeniden bağlanıyor...");
+      }
+    } finally {
+      if (httpActive && !authBlocked) {
+        httpPollTimer = setTimeout(pollHostState, HTTP_POLL_INTERVAL_MS);
+      }
+    }
+  }
+
+  function startHttpFallback() {
+    if (authBlocked || httpActive) return;
+    transportMode = "http";
+    httpActive = true;
+    stopReconnect();
+    stopHeartbeat();
+    clearWsConnectTimeout();
+    if (ws) {
+      const oldWs = ws;
+      ws = null;
+      try {
+        oldWs.close();
+      } catch (_) {}
+    }
+    setConnStatus("reconnecting", "HTTP moduna geçiliyor...");
+    pollHostState();
+  }
+
+  async function sendCommand(payload) {
+    if (transportMode === "ws" && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return;
+    }
+    if (transportMode === "http") {
+      try {
+        const resp = await fetch("/api/host/command", {
+          method: "POST",
+          headers: getHostAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify(payload),
+          cache: "no-store",
+        });
+        if (resp.status === 401) {
+          stopHttpFallback();
+          sessionStorage.removeItem(HOST_KEY_STORAGE);
+          showAuthOverlay("Geçersiz Host PIN. Lütfen tekrar giriş yapın.");
+          return;
+        }
+        if (!resp.ok) {
+          showBanner("Komut gönderilemedi. Bağlantıyı kontrol edin.");
+          return;
+        }
+        const data = await resp.json();
+        if (data.warning) showBanner(data.warning);
+        if (data.state) {
+          latestState = data.state;
+          renderState(data.state);
+        }
+      } catch (_) {
+        showBanner("Sunucuya ulaşılamadı, yeniden deneniyor...");
+      }
+      return;
+    }
+    showBanner("Sunucu bağlantısı bekleniyor...");
   }
 
   function stopHeartbeat() {
@@ -188,7 +301,7 @@
   }
 
   function connectWebSocket() {
-    if (authBlocked) return;
+    if (authBlocked || httpActive) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -196,8 +309,19 @@
     const socket = new WebSocket(buildWsUrl());
     ws = socket;
 
+    clearWsConnectTimeout();
+    wsConnectTimeout = setTimeout(() => {
+      if (ws === socket && socket.readyState !== WebSocket.OPEN) {
+        startHttpFallback();
+      }
+    }, WS_CONNECT_TIMEOUT_MS);
+
     socket.onopen = () => {
       if (ws !== socket) return;
+      clearWsConnectTimeout();
+      stopHttpFallback();
+      transportMode = "ws";
+      wsEverOpened = true;
       reconnectAttempt = 0;
       setConnStatus("connected", "Bağlı");
       startHeartbeat();
@@ -245,11 +369,16 @@
 
     socket.onclose = (event) => {
       if (ws !== socket) return;
+      clearWsConnectTimeout();
       stopHeartbeat();
       ws = null;
       if (event.code === 4001) {
         sessionStorage.removeItem(HOST_KEY_STORAGE);
         showAuthOverlay("Geçersiz Host PIN. Lütfen tekrar giriş yapın.");
+        return;
+      }
+      if (!wsEverOpened || reconnectAttempt >= 2) {
+        startHttpFallback();
         return;
       }
       setConnStatus("disconnected", "Bağlantı koptu");
@@ -544,6 +673,11 @@
   }
 
   function renderState(state) {
+    const version = typeof state.state_version === "number" ? state.state_version : -1;
+    if (version >= 0 && version === lastRenderedVersion && state.phase === renderedPhase) {
+      return;
+    }
+
     quizTitleEl.textContent = state.title || "Canlı Bilgi Yarışması";
 
     if (state.phase === "LOBBY" || state.question_index < 0) {
@@ -551,6 +685,21 @@
     } else {
       progressPillEl.textContent = `Soru ${Math.min(state.question_index + 1, state.total_questions)} / ${state.total_questions}`;
       progressPillEl.classList.remove("hidden");
+    }
+
+    if (
+      state.phase === "QUESTION" &&
+      renderedPhase === "QUESTION" &&
+      state.question_index === renderedQuestionIndex
+    ) {
+      renderPlayersAndCounts(state);
+      const expectedDeadline = performance.now() + Math.max(0, state.remaining_ms || 0);
+      if (Math.abs(expectedDeadline - timerDeadlinePerf) > 1500) {
+        const q = state.question;
+        startCountdown(state.remaining_ms, (q && q.time_limit) || state.time_limit_sec);
+      }
+      lastRenderedVersion = version;
+      return;
     }
 
     renderPlayersAndCounts(state);
@@ -575,6 +724,10 @@
       default:
         break;
     }
+
+    renderedPhase = state.phase;
+    renderedQuestionIndex = state.question_index;
+    lastRenderedVersion = version;
   }
 
   async function verifyKey(key) {
