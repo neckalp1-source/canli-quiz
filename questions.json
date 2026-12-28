@@ -1,0 +1,78 @@
+{
+  "title": "Canlı Bilgi Yarışması",
+  "default_time_limit": 20,
+  "questions": [
+    {
+      "id": 1,
+      "question": "Türkiye'nin yüzölçümü bakımından en büyük gölü hangisidir?",
+      "options": [
+        "Tuz Gölü",
+        "Van Gölü",
+        "Beyşehir Gölü",
+        "Eğirdir Gölü"
+      ],
+      "correct_index": 1,
+      "time_limit": 20
+    },
+    {
+      "id": 2,
+      "question": "Güneş Sistemi'nde halkalarıyla en ünlü olan gezegen hangisidir?",
+      "options": [
+        "Jüpiter",
+        "Uranüs",
+        "Satürn",
+        "Neptün"
+      ],
+      "correct_index": 2,
+      "time_limit": 15
+    },
+    {
+      "id": 3,
+      "question": "Web sayfalarını sunucu ile şifreli ve güvenli şekilde taşımak için hangi protokol kullanılır?",
+      "options": [
+        "HTTP",
+        "FTP",
+        "SMTP",
+        "HTTPS"
+      ],
+      "correct_index": 3,
+      "time_limit": 15
+    },
+    {
+      "id": 4,
+      "question": "Periyodik tabloda 'Au' sembolü hangi elementi temsil eder?",
+      "options": [
+        "Altın",
+        "Gümüş",
+        "Alüminyum",
+        "Argon"
+      ],
+      "correct_index": 0,
+      "time_limit": 20
+    },
+    {
+      "id": 5,
+      "question": "Python programlama dili hangi yıl ilk kez yayımlanmıştır?",
+      "options": [
+        "1985",
+        "1991",
+        "1995",
+        "2000"
+      ],
+      "correct_index": 1,
+      "time_limit": 20
+    },
+    {
+      "id": 6,
+      "question": "Işığın boşluktaki yaklaşık hızı saniyede kaç kilometredir?",
+      "options": [
+        "150.000 km",
+        "200.000 km",
+        "300.000 km",
+        "450.000 km"
+      ],
+      "correct_index": 2,
+      "time_limit": 20
+    }
+  ]
+}
